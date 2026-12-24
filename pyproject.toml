@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atel"
+version = "0.1.0"
+description = "Agent Trust & Economy Layer (ATEL): identity, reputation and payment-based admission control for agent traffic. A simulation demo."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "matplotlib>=3.8",
+    "cryptography>=42",
+    "scikit-learn>=1.4",
+]
+
+[project.optional-dependencies]
+dashboard = ["streamlit>=1.38", "pandas>=2.0"]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

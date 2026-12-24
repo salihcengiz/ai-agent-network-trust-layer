@@ -1,0 +1,7 @@
+[theme]
+# The charts use a light palette validated against a white surface.
+base = "light"
+primaryColor = "#257de0"
+
+[browser]
+gatherUsageStats = false
