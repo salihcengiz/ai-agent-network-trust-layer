@@ -201,7 +201,7 @@ def goodput_timeseries(results: dict[str, RunResult], *, title: str, subtitle: s
     ax.set_xlim(0, T)
     ax.set_ylim(0, 1.05)
     ax.yaxis.set_major_formatter(PCT)
-    ax.set_xlabel("Time (ticks, 1 tick ≈ 1 s)")
+    ax.set_xlabel("Time (ticks, 1 tick is about 1 s)")
     ax.set_ylabel("Honest requests served")
     _ref_vline(ax, event[0], event[1], y=0.12)
     # Names at the right edge; the two baselines nearly coincide, so their labels are offset.
@@ -221,11 +221,11 @@ def metric_comparison(results: dict[str, RunResult]):
     colors = [SYSTEM_COLOR[k] for k in kinds]
     s = {k: results[k].summary for k in kinds}
     panels = [
-        ("1 · Honest goodput under attack", [s[k]["goodput_honest"] for k in kinds], lambda v: f"{v:.0%}", 1.0),
-        ("2 · Attacker spend", [s[k]["attacker_spend_usd"] for k in kinds], lambda v: f"${v:,.2f}", None),
-        ("3 · Attack requests stopped at the edge", [s[k]["attack_blocked"] for k in kinds],
+        ("1. Honest goodput under attack", [s[k]["goodput_honest"] for k in kinds], lambda v: f"{v:.0%}", 1.0),
+        ("2. Attacker spend", [s[k]["attacker_spend_usd"] for k in kinds], lambda v: f"${v:,.2f}", None),
+        ("3. Attack requests stopped at the edge", [s[k]["attack_blocked"] for k in kinds],
          lambda v: f"{v:.0%}", 1.0),
-        ("4 · ATEL header per honest request", [np.nan_to_num(s[k]["header_bytes_honest"]) for k in kinds],
+        ("4. ATEL header per honest request", [np.nan_to_num(s[k]["header_bytes_honest"]) for k in kinds],
          lambda v: f"{v:,.0f} B", None),
     ]
     for ax, (name, values, fmt, xmax) in zip(axes.flat, panels):
@@ -260,7 +260,7 @@ def sweep_ip(rows: list[dict]):
     ax.set_ylabel("Honest goodput under attack")
     _system_legend(ax, SYSTEMS, loc="upper left", bbox_to_anchor=(0, 1.12))
     _title(fig, "IP rate limiting fails once the attacker has a few dozen addresses",
-           "Same flood (≈300 req/tick); the limiter allows 12 req/tick per IP. ATEL does not look at IPs.")
+           "Same flood (about 300 req/tick); the limiter allows 12 req/tick per IP. ATEL does not look at IPs.")
     return fig
 
 
@@ -284,7 +284,7 @@ def sweep_budget(rows: list[dict], no_defense_goodput: float, saturation_note: s
                 ha="right", va="bottom", fontsize=8, color=INK2)
     ax.plot(budgets, spend, color=SYSTEM_COLOR["atel"], lw=LINE_W, marker="o", ms=MARKER, mec=SURFACE, mew=1.5,
             zorder=3)
-    _end_label(ax, budgets[-1], spend[-1], f"Spent ${spend[-1]:.2f}", dy=10, ha="right")
+    _end_label(ax, budgets[-1], spend[-1], f"Spent ${spend[-1]:.2f}", dy=-12, ha="right")
     _budget_axis(ax, budgets)
     ax.set_yscale("symlog", linthresh=1)
     ax.set_yticks(budgets, [f"${b:,.0f}" for b in budgets])
@@ -327,8 +327,8 @@ def ablation(results: dict[str, RunResult], smooth: int = 5):
         s = r.summary
         ax.set_title(name, pad=20)
         ax.annotate(
-            f"Goodput {s['goodput_honest']:.0%} · attacker paid ${s['attacker_spend_usd']:.2f}"
-            f" · honest paid ${s['honest_spend_usd']:.2f}",
+            f"Goodput {s['goodput_honest']:.0%}, attacker paid ${s['attacker_spend_usd']:.2f}"
+            f", honest paid ${s['honest_spend_usd']:.2f}",
             (0, 1), xycoords="axes fraction", xytext=(0, 6), textcoords="offset points",
             fontsize=7.5, color=INK2, va="bottom",
         )
@@ -443,7 +443,7 @@ def ml(metrics: dict):
     ax.yaxis.set_major_formatter(PCT)
     ax.set_xlabel("False positive rate")
     ax.set_ylabel("True positive rate")
-    ax.set_title(f"ROC on held-out windows · AUC {metrics['roc_auc']:.3f}", pad=8)
+    ax.set_title(f"ROC on held-out windows, AUC {metrics['roc_auc']:.3f}", pad=8)
 
     ax = axes[0, 1]
     share = metrics["flagged_share_by_profile"]
@@ -454,7 +454,7 @@ def ml(metrics: dict):
     _hbars(ax, [names[p] for p in order], [share[p] for p in order], colors, fmt=lambda v: f"{v:.0%}", xmax=1.0)
     ax.set_title("Windows flagged as malicious (p ≥ 0.5)", pad=8)
     _title(fig, "The reputation model: logistic regression on three behavioural features",
-           f"Request rate, target diversity, failure rate · precision {metrics['precision']:.3f}, "
+           f"Request rate, target diversity, failure rate. Precision {metrics['precision']:.3f}, "
            f"recall {metrics['recall']:.3f}, F1 {metrics['f1']:.3f} on {metrics['n_test']:,} test windows")
     return fig
 

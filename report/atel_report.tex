@@ -1,0 +1,666 @@
+% ATEL project report, IEEE journal format (IEEEtran.cls, bare_jrnl template).
+% Build: cd report && tectonic atel_report.tex   (or: pdflatex atel_report.tex, twice)
+\documentclass[journal]{IEEEtran}
+
+\usepackage[T1]{fontenc}
+\usepackage{newtxtext,newtxmath} % Times, as in the IEEE templates
+\usepackage{cite}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{array}
+\usepackage{algorithmic}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,fit,backgrounds}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{../results/figures/}}
+\hyphenation{Sybil MEC ATEL gate-way de-le-ga-tion}
+
+\newcommand{\usd}[1]{\$#1}
+\raggedbottom % avoid stretched gaps between paragraphs
+
+\begin{document}
+
+\title{ATEL: An Agent Trust and Economy Layer for\\Admission Control of AI-Agent Traffic at the Mobile Edge}
+
+\author{Salih~Cengiz%
+\thanks{S.~Cengiz is with Gebze Technical University, Kocaeli, Turkey.}%
+\thanks{This report was prepared for the course CSE~476/575 Mobile Communication Networks, instructed by Prof.~Dr.~Hasari~{\c C}elebi, December~2026.}%
+\thanks{Source code, results and the interactive dashboard are available at \url{https://github.com/salihcengiz/ai-agent-network-trust-layer}.}}
+
+\markboth{CSE 476/575 Mobile Communication Networks, Project Report, December~2026}%
+{Cengiz: ATEL: An Agent Trust and Economy Layer}
+
+\maketitle
+
+\begin{abstract}
+Abuse defenses on today's Internet assume that the client is a human and that identities are expensive. Neither assumption holds when autonomous AI agents become the main users of network services: legitimate traffic is machine-generated, and an attacker can create thousands of agent identities and rotate through thousands of IP addresses in seconds. This report presents the Agent Trust and Economy Layer (ATEL), a thin protocol layer between the transport and application layers. Every ATEL message carries an Ed25519 agent identity and a signed delegation chain that ties the agent to a human subscriber registered with the mobile operator, and that limits the agent's scope, budget and lifetime. A gateway on a Multi-access Edge Computing (MEC) server verifies these credentials, looks up the agent's behavioural reputation, computed by a logistic-regression model, and admits the message for free, asks for an x402-style micropayment, or drops it at the edge. Fresh identities start in the paid tier, so creating new identities gives an attacker no advantage. In a discrete-time simulation of a Sybil flood with 5,000 rotating IP addresses and identity whitewashing, ATEL serves 99.9\% of honest requests, against 28.3\% with no defense and 27.8\% with per-IP rate limiting. It also turns the attack into a cost of \usd{0.001} per delivered request and blocks all 21,607 messages that carry forged, replayed or out-of-policy credentials. The cost is a 180-byte header and about 68~$\mu$s of single-core gateway CPU time per trusted message. An ablation study shows that reputation-ordered service, not payment, is what protects honest users; payments make the attack expensive and bound its duration.
+\end{abstract}
+
+\begin{IEEEkeywords}
+AI agents, Sybil attack, admission control, multi-access edge computing, delegation, reputation systems, micropayments, x402, Ed25519.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{A}{utonomous} software agents built on large language models now search, book, buy and negotiate on behalf of people. They call web APIs and other agents directly, often through standard tool interfaces such as the Model Context Protocol~\cite{mcp}, and they delegate parts of a task to sub-agents. Automated clients already produce about half of all web traffic~\cite{imperva}, and this share is growing. In such an \emph{internet of agents}, the mechanisms that keep services usable under abuse rest on two assumptions that no longer hold:
+\begin{enumerate}
+\item \emph{The client is a human.} CAPTCHAs~\cite{captcha} try to separate humans from machines. When most legitimate traffic comes from machines, that separation stops being useful.
+\item \emph{Identities are expensive.} Per-IP rate limiting assumes that one user controls few addresses. An attacker who rents a botnet or proxy pool, or uses an IPv6 prefix, controls thousands. Agent identities, being key pairs, cost nothing at all. This is the classic Sybil attack~\cite{douceur}.
+\end{enumerate}
+
+Agents also raise a question that current defenses do not answer: a service needs to know not only \emph{which} agent sent a request, but \emph{who authorized it, for what, how much it may spend, and until when}.
+
+This project proposes ATEL, the Agent Trust and Economy Layer. ATEL sits between the transport and the application layer and combines four mechanisms that existing systems use only separately: verifiable identity, attenuating delegation, behavioural reputation and per-message micropayments. The admission decision is made at a MEC gateway next to the base station~\cite{etsimec,mao}, so abusive traffic is stopped close to its source, before it enters the core network.
+
+The contributions of the project are the following:
+\begin{itemize}
+\item a protocol design with a compact binary header, delegation chains rooted in operator-registered subscriber keys, a three-tier reputation policy and an x402-style payment flow;
+\item a Python implementation of the protocol layer with real Ed25519 signatures, a simulated hash-chained payment ledger and a gateway admission pipeline;
+\item a discrete-time simulation that compares ATEL with no defense and with per-IP rate limiting under six scenarios, measured with four families of metrics: honest goodput, attacker cost, detection and protocol overhead;
+\item an ablation study that isolates the contribution of each mechanism, and an interactive Streamlit dashboard.
+\end{itemize}
+
+The rest of the report is organized as follows. Section~\ref{sec:related} reviews related work. Section~\ref{sec:model} states the system and threat model. Section~\ref{sec:design} describes the ATEL design. Section~\ref{sec:method} explains the simulation methodology and Section~\ref{sec:results} the results. Section~\ref{sec:discussion} discusses limitations and future work, and Section~\ref{sec:conclusion} concludes.
+
+\section{Background and Related Work}\label{sec:related}
+
+\subsection{Sybil Attacks and Rate Limiting}
+Douceur showed that without a trusted authority that certifies identities, a single entity can always present itself as many~\cite{douceur}. Defenses either bind identities to a scarce resource or infer trust from structure, for example social graphs as in SybilGuard~\cite{sybilguard}. Flooding defenses in practice rely on per-source rate limiting and filtering~\cite{mirkovic}. Their weakness is that the source address is a poor proxy for the user. On the attack side, addresses are cheap. On the honest side, mobile operators place many subscribers behind a few public addresses using carrier-grade NAT (CGNAT)~\cite{cgnat}, so a per-IP limit penalizes innocent users who share an address with heavy ones.
+
+\subsection{Reputation Systems}
+Reputation systems estimate future behaviour from past behaviour~\cite{resnick}. EigenTrust aggregates local trust values across a peer-to-peer network~\cite{eigentrust}. A known weakness is \emph{whitewashing}: when new identities are free and start with a neutral or positive reputation, a misbehaving user simply discards a bad identity and returns with a fresh one~\cite{whitewash}. Feldman et~al.\ showed that the remedy is to make newcomers start below established users, which is the approach ATEL takes, with a monetary toll instead of a pure penalty.
+
+\subsection{Economic Defenses}
+Dwork and Naor proposed charging a computational price per message to deter junk mail~\cite{dworknaor}, an idea later deployed as Hashcash~\cite{hashcash}. Proof-of-work costs honest and malicious senders the same, and it costs nothing to an attacker with spare hardware. HTTP reserves status code 402 \emph{Payment Required}~\cite{rfc9110}, and the recent x402 protocol uses it for per-request stablecoin payments between machines~\cite{x402}. ATEL adopts the x402 interaction pattern but charges only identities that have not yet earned trust.
+
+\subsection{Delegation and Authorization}
+OAuth~2.0 delegates access through bearer tokens issued by an authorization server~\cite{oauth}. SPKI/SDSI certificates~\cite{spki} and Macaroons~\cite{macaroons} support decentralized delegation in which each step can only \emph{attenuate}, that is narrow, the authority it received. ATEL delegation chains follow this attenuation principle, add an explicit spending budget per link, and require the chain to start at a human key registered with the operator.
+
+\subsection{Multi-access Edge Computing}
+MEC places compute and storage at the edge of the mobile network, next to the radio access network~\cite{etsimec,mao}. A MEC host sees every packet from the user equipment before it reaches the core network, and the operator that runs it already knows its subscribers through the SIM. Both properties make it a natural place for an admission-control gateway.
+
+\section{System and Threat Model}\label{sec:model}
+
+\subsection{System Model}
+Fig.~\ref{fig:arch} shows the deployment. A human subscriber owns a root key pair that is registered with the mobile operator, for example bound to a SIM or eSIM. The subscriber authorizes one or more agents running on the user equipment, and an agent may delegate a narrower authority to a sub-agent. Every agent message passes through the operator's MEC gateway before it reaches the agent services behind it. These services have a finite total capacity of $C$ requests per tick; requests admitted beyond $C$ are dropped.
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}[
+    font=\footnotesize, >=Stealth,
+    layer/.style={draw, minimum width=33mm, minimum height=9mm, align=center, inner sep=2pt},
+    box/.style={draw, rounded corners=2pt, align=center, minimum height=10mm, inner sep=3pt},
+    lbl/.style={font=\scriptsize, align=center}
+]
+% (a) protocol stack
+\node[layer] (app) at (16mm,10mm) {Application\\{\scriptsize agent services, API calls}};
+\node[layer, fill=blue!12, below=0pt of app, very thick] (atel) {\textbf{ATEL}\\{\scriptsize identity, delegation,}\\[-0.3ex]{\scriptsize reputation, payment}};
+\node[layer, below=0pt of atel] (tr) {Transport\\{\scriptsize TCP / QUIC}};
+\node[layer, below=0pt of tr] (net) {Network\\{\scriptsize IP}};
+\node[lbl] at (16mm,-48mm) {(a) Position in the protocol stack};
+
+% (b) deployment
+\node[box] (human) at (62mm,14mm) {Human subscriber\\{\scriptsize root key bound to SIM/eSIM}};
+\node[box] (ue) at (62mm,-10mm) {Agent and sub-agent\\{\scriptsize on the user equipment}};
+\node[box, fill=red!8] (syb) at (62mm,-34mm) {Sybil identities\\{\scriptsize thousands of keys and IPs}};
+\node[box, fill=blue!12, very thick] (gw) at (112mm,-10mm) {MEC gateway (ATEL)\\{\scriptsize next to the base station}\\[-0.3ex]{\scriptsize verify, look up score, decide}};
+\node[box, dashed] (reg) at (112mm,14mm) {Operator registry\\{\scriptsize registered root keys}};
+\node[box, dashed] (state) at (112mm,-34mm) {Reputation store and ledger\\{\scriptsize scores, wallets, hash-linked blocks}};
+\node[box] (svc) at (163mm,-10mm) {Agent services\\{\scriptsize capacity $C$ req/tick}};
+
+\draw[->] (human) -- node[lbl, right] {signed delegation} (ue);
+\draw[->, thick] (ue) -- node[lbl, above] {ATEL\\messages} (gw);
+\draw[->, thick, red!70!black] (syb.east) -- node[lbl, below right, pos=0.35] {flood} (gw.south west);
+\draw[->, thick] (gw) -- node[lbl, above] {FREE /\\PAID} (svc);
+\draw[dashed] (reg) -- (gw);
+\draw[dashed] (state) -- (gw);
+\node[lbl, anchor=north] at (146mm,-17mm) {REJECT:\\dropped at the edge};
+\node[lbl] at (112mm,-48mm) {(b) Deployment at the mobile edge};
+\end{tikzpicture}
+\caption{ATEL architecture. (a) ATEL is a thin layer between transport and application. (b) A gateway on the MEC host next to the base station verifies identity and delegation against the operator's registry, looks up reputation, and forwards, charges or drops each message before it reaches the core network.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Threat Model}
+The attacker wants to exhaust the service capacity so that honest agents are not served, or to obtain service at no cost. The attacker
+\begin{itemize}
+\item controls a small number of registered human accounts (three in the simulation) and a limited budget (\usd{5} by default) spread over their wallets;
+\item can create any number of agent identities at no cost, and replaces an identity as soon as it is rejected (whitewashing);
+\item sends each request from an address drawn from a large IP pool (5,000 by default), at no cost per address;
+\item may behave honestly for a while to build reputation before attacking (reputation farming);
+\item may forge signatures, replay messages, forge or reuse expired delegation chains, request a scope beyond the delegated one, or present chains rooted in unregistered keys.
+\end{itemize}
+The attacker cannot break Ed25519, cannot obtain the private keys of honest agents, and cannot register unlimited human subscribers, because SIM registration is tied to a legal identity, as it is in Turkey and many other countries. The gateway and the operator registry are trusted.
+
+\section{ATEL Design}\label{sec:design}
+
+\subsection{Identities}
+Agent identities are Ed25519 key pairs~\cite{rfc8032,ed25519}. They are created freely and are never registered; the 32-byte public key is the agent identifier. Human identities are root key pairs registered with the operator. This keeps agents cheap and private while making every agent accountable to a real subscriber.
+
+\subsection{Delegation Chains}
+A delegation chain runs from a human to an agent and, optionally, to a sub-agent. Each link is signed by its issuer and contains the fields in Table~\ref{tab:link}. The scope is a bitmask of the service endpoints the subject may call, and the budget is the amount, in micro-dollars, that the subject may spend from the human's wallet.
+
+\begin{table}[!t]
+\renewcommand{\arraystretch}{1.15}
+\caption{Fields of One Delegation Link (148 Bytes)}
+\label{tab:link}
+\centering
+\begin{tabular}{l l r}
+\hline
+Field & Meaning & Bytes\\
+\hline
+\texttt{issuer\_pk} & public key of the delegating party & 32\\
+\texttt{subject\_pk} & public key of the delegate & 32\\
+\texttt{scope\_mask} & allowed service targets (u32) & 4\\
+\texttt{budget} & spending limit in $\mu$\$ & 8\\
+\texttt{expiry} & last valid tick & 8\\
+\texttt{sig} & issuer's Ed25519 signature & 64\\
+\hline
+\end{tabular}
+\end{table}
+
+For a chain $L_1,\dots,L_n$ presented by agent $a$, the gateway accepts only if all of the following hold:
+\begin{enumerate}
+\item the root $L_1.\mathit{issuer}$ is in the operator registry;
+\item links are connected, $L_i.\mathit{subject} = L_{i+1}.\mathit{issuer}$, and $L_n.\mathit{subject} = a$;
+\item each link attenuates its parent: $\mathit{scope}_{i+1} \subseteq \mathit{scope}_i$, $\mathit{budget}_{i+1} \le \mathit{budget}_i$ and $\mathit{expiry}_{i+1} \le \mathit{expiry}_i$;
+\item no link has expired, the requested target is in $\mathit{scope}_n$, and $n \le 3$;
+\item every link signature is valid.
+\end{enumerate}
+A verified chain is cached under its hash. Later messages carry only the 32-byte chain hash instead of the full chain, so first contact pays the verification cost once.
+
+\subsection{Message Header}
+Table~\ref{tab:header} lists the ATEL header fields. The agent signs all fields, including the chain or chain reference and the payment authorization, so none of them can be swapped in transit. The sequence number is strictly increasing per agent and protects against replay; the payload is bound to the header through its hash. With $n$ chain links, the header size is
+\begin{equation}
+H = 148 + H_{\mathrm{chain}} + 96\,\delta_{\mathrm{PAID}}\ \text{bytes},
+\label{eq:header}
+\end{equation}
+where $H_{\mathrm{chain}} = 1 + 148\,n$ on first contact, when the full chain is sent, and $H_{\mathrm{chain}} = 32$ for a cached chain reference; $\delta_{\mathrm{PAID}} = 1$ if the message carries a payment and 0 otherwise.
+A trusted (FREE) message with a cached chain is therefore 180~B, and a paid message 276~B.
+
+The reputation score is deliberately \emph{not} carried in the header. A score reported by the agent itself cannot be trusted, so the gateway looks it up in its own store, much as a traffic officer queries the licence database instead of trusting the driver.
+
+\begin{table}[!t]
+\renewcommand{\arraystretch}{1.15}
+\caption{ATEL Header Fields}
+\label{tab:header}
+\centering
+\begin{tabular}{l r}
+\hline
+Field & Bytes\\
+\hline
+version, flags & 2\\
+agent public key & 32\\
+sequence number (replay protection) & 8\\
+tick (timestamp) & 8\\
+target service & 2\\
+payload hash & 32\\
+signature over all fields & 64\\
+\hline
+\emph{base size} & \emph{148}\\
+\hline
+delegation chain, first contact & $1 + 148n$\\
+\quad or cached chain reference & 32\\
+payment authorization (PAID tier only) & 96\\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Behavioural Reputation}
+At the end of every window of $W=5$ ticks, the gateway computes three features for each agent, using only messages whose signatures verified:
+\begin{equation}
+\mathbf{x} = \Big(\log(1+r),\ \frac{d}{S},\ \frac{f + \pi\,k}{s + k}\Big),
+\label{eq:features}
+\end{equation}
+where $r$ is the request rate in requests per tick, $d$ the number of distinct targets the agent contacted, $S=20$ the number of service targets, and $f$ and $s$ the numbers of failed and served requests. The failure rate is smoothed toward a prior $\pi=0.1$ with weight $k=2$, so that a single failure does not dominate a sparse window. A logistic-regression model gives the probability that the window is malicious, $p = \sigma(\mathbf{w}^{\top}\tilde{\mathbf{x}} + b)$, where $\tilde{\mathbf{x}}$ is the standardized feature vector. The reputation score $s_a\in[0,1]$ is updated with an exponential moving average,
+\begin{equation}
+s_a \leftarrow (1-\alpha)\,s_a + \alpha\,(1-p), \qquad \alpha = 0.3,
+\label{eq:ema}
+\end{equation}
+so that a single bad window does not ruin a score, while sustained misbehaviour lowers it quickly. An agent with fewer than three attempts in a window keeps accumulating evidence until it has enough. The score maps to a tier:
+\begin{equation}
+\mathrm{tier}(s_a) = \begin{cases}
+\text{FREE} & s_a \ge 0.75,\\
+\text{PAID} & 0.35 \le s_a < 0.75,\\
+\text{REJECT} & s_a < 0.35.
+\end{cases}
+\label{eq:tier}
+\end{equation}
+Every new identity starts at $s_a = 0.5$, in the PAID tier. A whitewashing attacker therefore returns, at best, to a tier in which every message costs money.
+
+The model is trained offline on a separate calibration run with a different seed and no defense. The run mixes honest casual and heavy agents with flooding and low-and-slow attackers whose rates and failure probabilities are jittered. The labelled windows are split 70/30 with stratification, and the model is trained with class-balanced weights using scikit-learn~\cite{sklearn}. At run time, inference is a dot product in NumPy.
+
+\subsection{Payments}
+Payments follow the x402 pattern~\cite{x402} (Fig.~\ref{fig:seq}):
+\begin{enumerate}
+\item A PAID-tier message without a payment receives \texttt{402 Payment Required} with the price, \usd{0.001} per message.
+\item The agent retries with a signed payment authorization that names the payee, the amount and a nonce; the payer is the message's agent key. This costs one extra round trip.
+\item The gateway checks the signature and the nonce, the budget of every link in the delegation chain and the human's wallet balance, and then \emph{reserves} the amount.
+\item The reservation is \emph{settled} only if the message is actually served, and \emph{released} if it is dropped for lack of capacity.
+\item Every ten ticks, settled payments are sealed into a block linked to the previous block by its hash, in the manner of a blockchain~\cite{nakamoto}.
+\end{enumerate}
+Agents learn their tier from the gateway's responses and attach a payment up front while they are in the PAID tier, so in steady state 402 challenges are rare. The ledger is simulated: balances are integer micro-dollars, and no real chain or testnet is used.
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}[font=\scriptsize, >=Stealth,
+  actor/.style={draw, fill=blue!10, rounded corners=1.5pt, minimum width=14mm, minimum height=6mm, align=center, inner sep=1pt},
+  msg/.style={->}, ret/.style={->, dashed}]
+\def\xh{0}\def\xa{2.1}\def\xg{4.6}\def\xs{7.1}
+\node[actor] (H) at (\xh,0) {Human};
+\node[actor] (A) at (\xa,0) {Agent (UE)};
+\node[actor] (G) at (\xg,0) {MEC gateway};
+\node[actor] (S) at (\xs,0) {Service};
+\foreach \x in {\xh,\xa,\xg,\xs} \draw[gray] (\x,-0.3) -- (\x,-8.3);
+\draw[msg] (\xh,-1.35) -- node[above, align=center] {delegation\\(scope, budget,\\expiry)} (\xa,-1.35);
+\draw[msg] (\xa,-1.8) -- node[above] {signed message + chain} (\xg,-1.8);
+\draw[->] (\xg,-2.05) -- ++(0.35,0) -- ++(0,-0.35) node[right, align=left, pos=0.5] {verify replay,\\chain, signature} -- (\xg,-2.4);
+\draw[->] (\xg,-2.7) -- ++(0.35,0) -- ++(0,-0.3) node[right, pos=0.5] {look up score} -- (\xg,-3.0);
+% alt frame
+\draw[dashed, gray] (1.75,-3.25) rectangle (7.4,-7.3);
+\node[draw, fill=white, anchor=north west, inner sep=1pt] (alt) at (1.75,-3.25) {alt};
+\node[anchor=north west, gray!60!black, fill=white, inner sep=1pt] at ($(alt.north east)+(0.1,0)$) {[FREE]};
+\draw[msg] (\xg,-3.8) -- node[above] {forward (free)} (\xs,-3.8);
+\draw[dashed, gray] (1.75,-4.05) -- (7.4,-4.05);
+\node[anchor=north west, gray!60!black, fill=white, inner sep=1pt] at (1.8,-4.1) {[PAID]};
+\draw[ret] (\xg,-4.75) -- node[above] {402 (price)} (\xa,-4.75);
+\draw[msg] (\xa,-5.35) -- node[above] {retry + payment} (\xg,-5.35);
+\draw[msg] (\xg,-6.0) -- node[above, align=center] {forward;\\settle if served} (\xs,-6.0);
+\draw[dashed, gray] (1.75,-6.25) -- (7.4,-6.25);
+\node[anchor=north west, gray!60!black, fill=white, inner sep=1pt] at (1.8,-6.3) {[REJECT]};
+\draw[ret] (\xg,-7.0) -- node[above] {dropped at the edge} (\xa,-7.0);
+\draw[ret] (\xs,-7.85) -- node[above, fill=white, inner sep=1pt, pos=0.3] {response} (\xa,-7.85);
+\end{tikzpicture}
+\caption{Message flow. The gateway verifies credentials, looks up the sender's reputation and, depending on the tier, forwards the message, asks for an x402-style payment, or drops it.}
+\label{fig:seq}
+\end{figure}
+
+\subsection{Gateway Pipeline}
+The gateway orders its checks from cheap to expensive and commits state only after a signature has verified (Fig.~\ref{fig:pipeline}). Two invariants follow. First, a forged message never advances the replay counter or touches the reputation features of the agent it claims to come from, so an attacker cannot harm an honest agent by impersonating it. Second, messages from REJECT-tier agents are still authenticated and observed, so a wrongly demoted agent can recover by behaving well.
+
+When the admitted load exceeds capacity, the gateway serves requests in descending order of reputation, with seeded random tie-breaking. Trusted traffic is therefore never crowded out by paid traffic: paying identities can use only the capacity left over by trusted ones.
+
+\begin{figure}[!t]
+\centering
+\fbox{\parbox{0.93\columnwidth}{\small
+\textbf{Input:} message $m$ from agent $a$ at tick $t$\\[-0.6ex]
+\begin{algorithmic}[1]
+\IF{$m.\mathit{seq} \le \mathit{last\_seq}[a]$} \STATE \textbf{block} (replay) \ENDIF
+\IF{chain reference unknown \OR chain fails structure, expiry or scope check} \STATE \textbf{block} (delegation error) \ENDIF
+\IF{signature of $m$ (and, on first contact, of each link) is invalid} \STATE \textbf{block} (bad signature) \ENDIF
+\STATE $\mathit{last\_seq}[a] \leftarrow m.\mathit{seq}$; record $m$ for $a$'s features
+\IF{$\mathrm{tier}(s_a) = \text{REJECT}$} \STATE \textbf{block} (rejected)
+\ELSIF{$\mathrm{tier}(s_a) = \text{FREE}$} \STATE \textbf{admit}
+\ELSIF{$m$ has no valid payment} \STATE \textbf{reply} 402 with price
+\ELSIF{chain budgets and wallet cover the price} \STATE reserve price; \textbf{admit}
+\ELSE \STATE \textbf{block} (insufficient funds) \ENDIF
+\end{algorithmic}
+\vspace{0.3ex}
+\textbf{Overload:} serve admitted messages in descending $s_a$; settle reservations of served messages, release the rest.}}
+\caption{Admission pipeline of the MEC gateway (\texttt{MecGateway.handle}).}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Design Choices}
+The original proposal left several choices open. This implementation makes the following ones:
+\begin{itemize}
+\item reputation is looked up at the gateway, not carried in messages;
+\item human roots are registered with the operator, while agent identities stay free;
+\item the ledger is simulated with integer micro-dollar wallets and hash-linked blocks;
+\item the reputation model is plain logistic regression on three features, the simplest model that is still learned from data;
+\item paid traffic is charged only when it is served, and it is served after trusted traffic.
+\end{itemize}
+
+\section{Simulation Methodology}\label{sec:method}
+
+\subsection{Simulator}
+The simulator advances in discrete ticks of about one second. In each tick:
+\begin{enumerate}
+\item agents generate request intents from a Poisson process with a target and a validity flag;
+\item under ATEL, agents sign each intent when it reaches the gateway, so sequence numbers follow arrival order;
+\item the defense admits, challenges or blocks each request;
+\item the first $C$ admitted requests in the defense's service order are served, and the rest are dropped;
+\item outcomes are fed back: payments are settled or released, features are updated, agents learn their tier, and the attacker replaces rejected identities;
+\item every $W$ ticks the reputation window closes, and every ten ticks a ledger block is sealed.
+\end{enumerate}
+Runs are deterministic for a given seed, and every defense sees the same honest traffic. Table~\ref{tab:params} lists the default parameters of the main scenario.
+
+\begin{table}[!t]
+\renewcommand{\arraystretch}{1.15}
+\caption{Main Scenario Parameters}
+\label{tab:params}
+\centering
+\begin{tabular}{>{\raggedright\arraybackslash}p{0.27\columnwidth} >{\raggedright\arraybackslash}p{0.63\columnwidth}}
+\hline
+Time & 300 ticks; attack during $[60, 300)$; seed 7\\
+Service & $S = 20$ targets, $C = 100$ requests/tick in total\\
+Honest agents & 50 agents of 35 humans; 80\% casual (0.3 to 1 req/tick, 1 to 3 targets), 20\% heavy (1.5 to 3 req/tick, 2 to 4 targets); 2 to 8\% failures; 30\% act through a sub-agent; all behind 8 CGNAT addresses\\
+Newcomers & 10 honest agents joining during ticks 90 to 240\\
+Honest wallets & \usd{5} per human; \usd{2} delegation budget per agent, \usd{1} per sub-agent\\
+Attacker & 3 registered humans, \usd{5} budget; 25 concurrent Sybils at 12 req/tick each (about 300 req/tick) to uniform targets, 60\% failures; 5,000-address IP pool; immediate whitewashing\\
+ATEL & price \usd{0.001}/message; $s_0 = 0.5$, $\alpha = 0.3$, $W = 5$; FREE $\ge 0.75$, REJECT $< 0.35$\\
+IP rate limit & token bucket per address, 12 req/tick, burst 24\\
+Payload & nominal 1~KB, for overhead ratios\\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Baselines}
+\emph{No defense} admits every request; when the load exceeds capacity, requests are served in random order. \emph{IP rate limiting} keeps a token bucket per source address with a rate of 12 requests per tick and a burst of 24. This is just above the load of the busiest honest CGNAT address, so without an attack it blocks less than 1\% of honest traffic.
+
+\subsection{Scenarios}
+\begin{enumerate}
+\item \emph{Main:} the Sybil flood of Table~\ref{tab:params} under all three defenses.
+\item \emph{IP pool sweep:} attacker pool $P\in\{1, 5, 10, 25, 50, 100, 10^3, 10^4\}$.
+\item \emph{Budget sweep:} attacker budget $B\in\{0,1,2,5,10,20,50\}$ dollars under ATEL.
+\item \emph{Ablation:} ATEL without payments, without ML reputation updates, or without reputation-ordered service.
+\item \emph{Reputation farming:} 25 sleeper Sybils behave honestly from tick 0, reach the FREE tier, and flood at tick 150.
+\item \emph{Credential abuse:} 30\% of attack messages carry one of six kinds of invalid credentials: impersonation (forged signature), replay, forged chain, expired chain, scope escalation and unregistered root.
+\end{enumerate}
+
+\subsection{Metrics}
+\emph{Honest goodput} is the share of honest requests offered during the attack that were served:
+\begin{equation}
+G = \frac{\sum_{t \in [60,300)} \mathrm{served}_h(t)}{\sum_{t \in [60,300)} \mathrm{offered}_h(t)},
+\end{equation}
+reported overall and separately for established agents and newcomers. \emph{Attacker cost} is the total spend, the cost per delivered attack request, and the share of attack traffic that reaches the service. \emph{Detection} covers offline ML precision, recall, F1 and ROC-AUC; online time-to-reject; the share of honest agents ever rejected or demoted; and the share of attack and honest traffic stopped at the edge. \emph{Overhead} covers header bytes, gateway CPU time per message, 402 challenges per 1,000 honest requests, and honest spending.
+
+\subsection{Cryptography Modes}
+The main and credential-abuse runs, and the overhead benchmark, use real Ed25519 from the \texttt{cryptography} library. Sweeps and the dashboard use a fast keyed-hash stand-in based on BLAKE2b. The simulation only ever needs the answer ``valid or invalid'' from a signature, so both modes give identical results; a test enforces this. The stand-in is not a secure signature scheme and is used only inside the simulator.
+
+\section{Results}\label{sec:results}
+
+\subsection{Main Scenario}
+Table~\ref{tab:main} and Figs.~\ref{fig:goodput} and~\ref{fig:rep} summarize the main comparison. Without a defense, the services receive about 357 requests per tick (about 57 honest and 300 attack) for 100 slots, and every request has roughly the same chance of being served, which is $100/357$, or about 28\%. Honest and attack traffic are therefore both served at about 28\%.
+
+Per-IP rate limiting gives almost the same result. Spread over 5,000 addresses, the attack sends only about 0.06 requests per address per tick, far below the limit of 12, so no attack request is ever throttled. Meanwhile 50 honest agents share 8 CGNAT addresses, about six agents per address. When heavy agents and newcomers land on the same address, its load exceeds the limit, and 2.1\% of honest requests are blocked. The rate limiter misses the attacker and penalizes innocent users.
+
+ATEL serves 99.9\% of honest requests: 100.0\% for established agents and 99.1\% for newcomers, with no tick below 90\% goodput. Each Sybil identity starts in the PAID tier, pays for its requests, and is rejected on average 8 ticks after its first message (Fig.~\ref{fig:rep}). The attacker cycled through 600 identities. Because trusted traffic is served first, paid attack traffic only fills the capacity that honest agents leave free. The budget of \usd{5} bought 4,998 delivered attack requests, 6.9\% of the attack traffic, at exactly the price of \usd{0.001} each, and was exhausted at tick 176. From then on, all attack traffic was blocked at the edge. No honest agent was ever rejected; 6.7\% were briefly demoted from FREE to PAID. Honest agents spent \usd{2.41} in total. Established agents paid \usd{1.09} before the attack, while every agent still started in the PAID tier, and \usd{0.89} during the attack, while a few of them were briefly demoted. Newcomers paid \usd{0.43}; reaching the FREE tier took a newcomer 18.2 ticks and \usd{0.043} on average. The 30 sealed ledger blocks passed the hash-chain check.
+
+\begin{table}[!t]
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{4pt}
+\caption{Main Scenario Results (Real Ed25519, Seed 7)}
+\label{tab:main}
+\centering
+\begin{tabular}{l r r r}
+\hline
+Metric & None & IP-RL & ATEL\\
+\hline
+\multicolumn{4}{l}{\emph{Honest goodput}}\\
+\quad served under attack & 28.3\% & 27.8\% & \textbf{99.9\%}\\
+\quad established agents & 28.2\% & 27.9\% & 100.0\%\\
+\quad newcomers & 28.9\% & 27.1\% & 99.1\%\\
+\quad ticks with goodput $< 90\%$ & 240 & 240 & 0\\
+\multicolumn{4}{l}{\emph{Attacker cost}}\\
+\quad attacker spend & \usd{0} & \usd{0} & \usd{5.00}\\
+\quad cost per delivered attack req. & \usd{0} & \usd{0} & \usd{0.001}\\
+\quad attack reaching the service & 28.0\% & 28.1\% & 6.9\%\\
+\quad Sybil identities used & 25 & 25 & 600\\
+\multicolumn{4}{l}{\emph{Detection}}\\
+\quad attack stopped at the edge & 0\% & 0\% & 58.6\%\\
+\quad honest stopped at the edge & 0\% & 2.1\% & 0\%\\
+\quad time to reject a Sybil (ticks) & n/a & n/a & 8.0\\
+\quad honest agents ever rejected & n/a & n/a & 0\%\\
+\quad honest agents ever demoted & n/a & n/a & 6.7\%\\
+\multicolumn{4}{l}{\emph{Overhead and honest cost}}\\
+\quad mean header per honest request & n/a & n/a & 195 B\\
+\quad 402s per 1,000 honest requests & n/a & n/a & 4.5\\
+\quad honest agents' total spend & n/a & n/a & \usd{2.41}\\
+\quad mean spend per newcomer & n/a & n/a & \usd{0.043}\\
+\hline
+\end{tabular}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.78\textwidth]{goodput_timeseries.png}
+\caption{Main scenario: honest requests served per tick (5-tick moving average). From tick 60, goodput drops to about 28\% with no defense and with IP rate limiting, while ATEL stays near 100\%.}
+\label{fig:goodput}
+\end{figure*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.78\textwidth]{reputation_trajectories.png}
+\caption{Reputation of sample agents under ATEL in the main scenario. Honest agents rise to the FREE tier within about 20 ticks; newcomers start at 0.5 and climb; Sybil identities fall below the REJECT threshold within about 8 ticks (dots) and are replaced by fresh, paying identities.}
+\label{fig:rep}
+\end{figure*}
+
+\subsection{When Does IP Rate Limiting Work?}
+Table~\ref{tab:ipsweep} repeats the main attack with different IP pool sizes. IP rate limiting protects honest users only while the attacker has very few addresses: honest goodput is 98\% with one attacker address, 84\% with five and 56\% with ten. To stay under the limit, the attacker needs only
+\begin{equation}
+P^{*} = \frac{\lambda_{\mathrm{attack}}}{r_{\mathrm{limit}}} = \frac{300}{12} = 25
+\end{equation}
+addresses, and from 25 addresses on, rate limiting is no better than no defense. Botnets, residential proxies and IPv6 prefixes make far more addresses than that available cheaply. ATEL never looks at source addresses, and its honest goodput stays at 100\% across the sweep.
+
+\begin{table}[!t]
+\renewcommand{\arraystretch}{1.15}
+\caption{Honest Goodput Versus Attacker IP Pool Size}
+\label{tab:ipsweep}
+\centering
+\begin{tabular}{r r r r}
+\hline
+Attacker addresses & No defense & IP rate limit & ATEL\\
+\hline
+1 & 28\% & 98\% & 100\%\\
+5 & 28\% & 84\% & 100\%\\
+10 & 28\% & 56\% & 100\%\\
+25 & 28\% & 28\% & 100\%\\
+50 & 28\% & 28\% & 100\%\\
+100 & 28\% & 28\% & 100\%\\
+1,000 & 28\% & 28\% & 100\%\\
+10,000 & 28\% & 28\% & 100\%\\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{What Does More Money Buy?}
+Fig.~\ref{fig:budget} shows the budget sweep. Up to \usd{5}, the attacker spends the whole budget and buys one delivered request per \usd{0.001}; the budget lasts until tick 81 for \usd{1}, tick 104 for \usd{2} and tick 176 for \usd{5}. Above that, spending saturates at \usd{9.27}, which is 9,271 requests, or about 39 per tick over the 240-tick attack. This is the capacity that honest traffic leaves free: since paid traffic is served after trusted traffic, extra money cannot buy more than the spare capacity. Established honest agents keep 100\% goodput at every budget, and newcomers, who are in the paid lane themselves while they earn trust, keep at least 98.6\%. With a budget of zero, the attack is blocked entirely.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.8\textwidth]{sweep_budget.png}
+\caption{Budget sweep under ATEL. Left: the attacker spends its whole budget up to \usd{5}; above that, spending saturates at \usd{9.27} because paid traffic can only use the capacity left by trusted traffic. Right: established agents keep 100\% goodput and newcomers at least 98.6\% at every budget, against 28\% with no defense.}
+\label{fig:budget}
+\end{figure*}
+
+\subsection{Ablation: Which Mechanism Does What?}
+Table~\ref{tab:ablation} and Fig.~\ref{fig:ablation} switch off one ATEL mechanism at a time. The result changes how ATEL should be understood. Payments do \emph{not} protect honest goodput: without them, goodput is 99.8\% against 99.9\% for full ATEL. What protects honest users is the combination of ML reputation and reputation-ordered service. Without ML updates, no agent ever leaves the PAID tier, so honest and attack traffic compete in the same lane, and honest agents pay \usd{14.65} instead of \usd{2.41}. Without reputation ordering, trusted agents are no longer served first. In both cases goodput falls to 85.0\%, with honest service collapsing for 59 ticks until the attacker's budget runs out.
+
+The role of payments is economic. Without them, the attacker pays nothing, the attack never stops, and the share of attack traffic reaching the service nearly doubles, from 6.9\% to 12.9\%. Payments make the attack expensive and bound its duration by the attacker's budget; ordering protects honest users while the attack lasts.
+
+\begin{table}[!t]
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{3.5pt}
+\caption{Ablation of ATEL Mechanisms}
+\label{tab:ablation}
+\centering
+\begin{tabular}{l r r r r r}
+\hline
+Variant & Goodput & Ticks & Attack & Attacker & Honest\\
+ & & $<90\%$ & reach & spend & spend\\
+\hline
+ATEL (full) & 99.9\% & 0 & 6.9\% & \usd{5.00} & \usd{2.41}\\
+No payment & 99.8\% & 0 & 12.9\% & \usd{0.00} & \usd{0.00}\\
+No ML reputation & 85.0\% & 59 & 7.0\% & \usd{5.00} & \usd{14.65}\\
+No rep.\ ordering & 85.0\% & 59 & 6.9\% & \usd{5.00} & \usd{2.27}\\
+\hline
+\end{tabular}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.86\textwidth]{ablation.png}
+\caption{Ablation. Removing ML reputation or reputation-ordered service makes honest goodput collapse until the attacker's \usd{5} budget is exhausted; removing payments leaves goodput intact but makes the attack free.}
+\label{fig:ablation}
+\end{figure*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.8\textwidth]{farming_timeseries.png}
+\caption{Reputation farming. Sleeper Sybils behave honestly, reach the FREE tier and flood at tick 150. ATEL demotes them 4 ticks after the strike and the outage lasts 5 ticks; with no defense and with IP rate limiting, goodput stays near 27\%.}
+\label{fig:farming}
+\end{figure*}
+
+\subsection{Reputation Farming}
+Behavioural reputation can be gamed for a short time. In the farming scenario, all sleeper identities had reached the FREE tier when they struck at tick 150. Because FREE traffic is served first, they briefly crowded out honest agents, and ATEL had a 5-tick outage (Fig.~\ref{fig:farming}). The next reputation windows demoted the sleepers to PAID 4 ticks after the strike and rejected them after 14 ticks. Over the period after the strike, honest goodput was 96.9\% under ATEL against 27.6\% with no defense and 26.1\% with IP rate limiting. Earning trust cost the attacker only \usd{0.23}, which shows that behaviour-based reputation alone is a weak barrier against patient attackers; Section~\ref{sec:discussion} discusses a remedy.
+
+\subsection{Credential Abuse}
+In the credential-abuse scenario, 30\% of attack messages carried invalid credentials. All 21,607 of them were blocked at the edge, each with the expected reason code (Table~\ref{tab:viol}). Impersonation targeted 50 honest agents: because forged messages never touch reputation or replay state, the final reputation of every impersonated agent was identical to a run without forgeries. Behavioural reputation could be fooled for a few ticks; the cryptographic checks were never fooled.
+
+\begin{table}[!t]
+\renewcommand{\arraystretch}{1.15}
+\caption{Credential Abuse: Gateway Outcomes (100\% Blocked)}
+\label{tab:viol}
+\centering
+\begin{tabular}{l l r}
+\hline
+Violation & Gateway reason & Messages\\
+\hline
+expired chain & \texttt{delegation\_expired} & 3,676\\
+forged chain & \texttt{bad\_link\_signature} & 3,671\\
+impersonation & \texttt{bad\_signature} & 3,548\\
+replay & \texttt{replay} & 3,588\\
+scope escalation & \texttt{scope\_escalation} & 3,541\\
+unregistered root & \texttt{unregistered\_root} & 3,583\\
+\hline
+total & & 21,607\\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Reputation Model}
+On 909 held-out windows (the model was trained on 2,120), the logistic regression reaches precision 0.998, recall 0.969, F1 0.983 and ROC-AUC 0.997 (Fig.~\ref{fig:roc}). The confusion matrix has 428 true negatives, 1 false positive, 15 false negatives and 465 true positives. No casual honest window and 1.0\% of heavy honest windows were flagged, against 100\% of flooding and 94.5\% of low-and-slow attacker windows. The standardized coefficients are $+9.81$ for target diversity, $+1.25$ for failure rate and $+1.11$ for log rate. Target diversity carries most of the signal: honest agents talk to a few favourite services, while Sybils spray requests across all of them. This explains why heavy but focused honest agents are rarely misclassified.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.8\textwidth]{ml_roc.png}
+\caption{Reputation model on held-out calibration windows. Left: ROC curve (AUC 0.997). Right: share of windows flagged as malicious ($p \ge 0.5$) per traffic profile.}
+\label{fig:roc}
+\end{figure*}
+
+\subsection{Protocol Overhead}
+Table~\ref{tab:overhead} gives the header sizes from \eqref{eq:header} and the gateway CPU time measured with real Ed25519 in single-threaded Python 3.13 on an Apple arm64 laptop. Most honest traffic uses the cached-chain form: the mean header per honest request in the main scenario was 195~B, about 19\% of a 1~KB payload. A FREE-tier message costs 68.4~$\mu$s at the gateway, dominated by one signature verification (64.0~$\mu$s), which corresponds to about 14,600 messages per second per core. A paid message needs a second verification for the payment authorization and costs 139.3~$\mu$s, and first contact with a two-link chain costs 211.5~$\mu$s. A per-IP token bucket costs only 0.18~$\mu$s, but, as shown above, it does not stop the attack. In the main run, honest agents saw only 4.5 402 challenges per 1,000 requests, because they attach payments up front once they know their tier.
+
+\begin{table}[!t]
+\renewcommand{\arraystretch}{1.15}
+\caption{Protocol Overhead}
+\label{tab:overhead}
+\centering
+\begin{tabular}{l r r}
+\hline
+\multicolumn{3}{l}{\emph{Header size}}\\
+Message & Bytes & \% of 1 KB\\
+\hline
+first contact, 1-link chain & 297 & 29.0\%\\
+first contact, 2-link chain & 445 & 43.5\%\\
+cached chain, FREE tier & 180 & 17.6\%\\
+cached chain + payment, PAID tier & 276 & 27.0\%\\
+\hline
+\multicolumn{3}{l}{\emph{Gateway CPU (median, real Ed25519, one core)}}\\
+Operation & Time & msg/s\\
+\hline
+Ed25519 verify & 64.0 $\mu$s & n/a\\
+FREE-tier message, cached chain & 68.4 $\mu$s & 14,625\\
+PAID-tier message, settled & 139.3 $\mu$s & 7,179\\
+first contact, 2-link chain & 211.5 $\mu$s & 4,729\\
+per-IP token bucket (baseline) & 0.18 $\mu$s & n/a\\
+\hline
+\end{tabular}
+\end{table}
+
+\section{Discussion and Limitations}\label{sec:discussion}
+
+\subsection{Interpretation}
+ATEL changes the attacker's economics in two ways. Identity becomes worthless as a resource: a fresh identity starts in the PAID tier, so whitewashing buys nothing but the right to pay. Address rotation becomes irrelevant, because admission never depends on the source address. What remains is a budget-limited attack that can only consume the capacity honest users leave free. The ablation shows that scheduling and payment play separate roles: reputation-ordered service protects honest goodput, and payments make abuse expensive and finite.
+
+\subsection{Limitations}
+\begin{itemize}
+\item \emph{Mimicry Sybils.} Identities that behave exactly like honest users forever cannot be distinguished by behaviour. Their load still consumes capacity, and farming the FREE tier cost only \usd{0.23}. Because every chain is rooted in a registered subscriber, a per-human quota on FREE-tier traffic or on concurrent identities is enforceable and is the natural remedy.
+\item \emph{Gateway CPU exhaustion.} A flood of fresh identities still costs signature verifications at the gateway. Cheap pre-filters, per-human limits on first-contact messages, or hardware-accelerated verification would bound this cost. A native implementation would also be far faster than the single-threaded Python measured here.
+\item \emph{Single gateway.} The simulation has one MEC gateway. When users move between cells, the gateways would need a shared reputation store, or the agent could carry a short-lived reputation token signed by the gateway.
+\item \emph{Synthetic environment.} The behaviour profiles are synthetic, and the model is trained on simulated traffic. The ledger is simulated; a real x402 deployment would settle on-chain, for example in a stablecoin through a facilitator.
+\item \emph{Static pricing.} A fixed price per message lets the attacker predict its cost. Congestion pricing, with a higher price while the paid lane is saturated, would make sustained flooding more expensive still.
+\end{itemize}
+
+\subsection{Future Work}
+Future work includes per-human quotas, gateway-signed reputation tokens for roaming between MEC hosts, integration with a real x402 facilitator and blockchain, dynamic pricing, pre-filters against verification floods, and training the reputation model on real agent traffic.
+
+\section{Conclusion}\label{sec:conclusion}
+This report presented ATEL, an admission-control layer for AI-agent traffic that combines verifiable identity, attenuating delegation rooted in operator-registered subscribers, ML-based behavioural reputation and x402-style micropayments, enforced at a MEC gateway. In simulation, ATEL kept honest goodput at 99.9\% under a Sybil flood that reduced both no defense and per-IP rate limiting to about 28\%. It forced the attacker to pay for every delivered request, stopped the attack once the budget was spent, and blocked every message with invalid credentials without harming the agents being impersonated. The overhead is modest: 180~bytes and about 68~$\mu$s per trusted message. The ablation study showed that reputation-ordered service protects honest users, while payments make abuse costly and finite. Reputation farming remains the main weakness; the registered human root that ATEL already requires makes per-human quotas a practical way to close it.
+
+\begin{thebibliography}{99}
+
+\bibitem{mcp}
+Anthropic, ``Model Context Protocol,'' 2024. [Online]. Available: \url{https://modelcontextprotocol.io}
+
+\bibitem{imperva}
+Imperva, ``2025 Bad Bot Report,'' Thales Group, 2025.
+
+\bibitem{captcha}
+L. von Ahn, M. Blum, N. J. Hopper, and J. Langford, ``CAPTCHA: Using hard AI problems for security,'' in \emph{Advances in Cryptology (EUROCRYPT 2003)}, LNCS, vol. 2656. Berlin, Germany: Springer, 2003, pp. 294-311.
+
+\bibitem{douceur}
+J. R. Douceur, ``The Sybil attack,'' in \emph{Proc. 1st Int. Workshop Peer-to-Peer Syst. (IPTPS)}, LNCS, vol. 2429. Berlin, Germany: Springer, 2002, pp. 251-260.
+
+\bibitem{etsimec}
+ETSI, ``Multi-access edge computing (MEC); Framework and reference architecture,'' ETSI GS MEC 003 V3.1.1, Mar. 2022.
+
+\bibitem{mao}
+Y. Mao, C. You, J. Zhang, K. Huang, and K. B. Letaief, ``A survey on mobile edge computing: The communication perspective,'' \emph{IEEE Commun. Surveys Tuts.}, vol. 19, no. 4, pp. 2322-2358, 4th Quart. 2017.
+
+\bibitem{sybilguard}
+H. Yu, M. Kaminsky, P. B. Gibbons, and A. Flaxman, ``SybilGuard: Defending against Sybil attacks via social networks,'' in \emph{Proc. ACM SIGCOMM}, 2006, pp. 267-278.
+
+\bibitem{mirkovic}
+J. Mirkovic and P. Reiher, ``A taxonomy of DDoS attack and DDoS defense mechanisms,'' \emph{ACM SIGCOMM Comput. Commun. Rev.}, vol. 34, no. 2, pp. 39-53, Apr. 2004.
+
+\bibitem{cgnat}
+S. Perreault, I. Yamagata, S. Miyakawa, A. Nakagawa, and H. Ashida, ``Common requirements for carrier-grade NATs (CGNs),'' IETF RFC 6888, Apr. 2013.
+
+\bibitem{resnick}
+P. Resnick, K. Kuwabara, R. Zeckhauser, and E. Friedman, ``Reputation systems,'' \emph{Commun. ACM}, vol. 43, no. 12, pp. 45-48, Dec. 2000.
+
+\bibitem{eigentrust}
+S. D. Kamvar, M. T. Schlosser, and H. Garcia-Molina, ``The EigenTrust algorithm for reputation management in P2P networks,'' in \emph{Proc. 12th Int. Conf. World Wide Web (WWW)}, 2003, pp. 640-651.
+
+\bibitem{whitewash}
+M. Feldman, C. Papadimitriou, J. Chuang, and I. Stoica, ``Free-riding and whitewashing in peer-to-peer systems,'' \emph{IEEE J. Sel. Areas Commun.}, vol. 24, no. 5, pp. 1010-1019, May 2006.
+
+\bibitem{dworknaor}
+C. Dwork and M. Naor, ``Pricing via processing or combatting junk mail,'' in \emph{Advances in Cryptology (CRYPTO '92)}, LNCS, vol. 740. Berlin, Germany: Springer, 1993, pp. 139-147.
+
+\bibitem{hashcash}
+A. Back, ``Hashcash: A denial of service counter-measure,'' Tech. Rep., Aug. 2002. [Online]. Available: \url{http://www.hashcash.org/papers/hashcash.pdf}
+
+\bibitem{rfc9110}
+R. Fielding, M. Nottingham, and J. Reschke, ``HTTP semantics,'' IETF RFC 9110, Jun. 2022.
+
+\bibitem{x402}
+Coinbase, ``x402: An open payment protocol for the internet,'' 2025. [Online]. Available: \url{https://www.x402.org}
+
+\bibitem{oauth}
+D. Hardt, ``The OAuth 2.0 authorization framework,'' IETF RFC 6749, Oct. 2012.
+
+\bibitem{spki}
+C. Ellison, B. Frantz, B. Lampson, R. Rivest, B. Thomas, and T. Ylonen, ``SPKI certificate theory,'' IETF RFC 2693, Sep. 1999.
+
+\bibitem{macaroons}
+A. Birgisson, J. G. Politz, {\'U}. Erlingsson, A. Taly, M. Vrable, and M. Lentczner, ``Macaroons: Cookies with contextual caveats for decentralized authorization in the cloud,'' in \emph{Proc. Netw. Distrib. Syst. Secur. Symp. (NDSS)}, 2014.
+
+\bibitem{rfc8032}
+S. Josefsson and I. Liusvaara, ``Edwards-curve digital signature algorithm (EdDSA),'' IETF RFC 8032, Jan. 2017.
+
+\bibitem{ed25519}
+D. J. Bernstein, N. Duif, T. Lange, P. Schwabe, and B.-Y. Yang, ``High-speed high-security signatures,'' \emph{J. Cryptogr. Eng.}, vol. 2, no. 2, pp. 77-89, 2012.
+
+\bibitem{sklearn}
+F. Pedregosa \emph{et al.}, ``Scikit-learn: Machine learning in Python,'' \emph{J. Mach. Learn. Res.}, vol. 12, pp. 2825-2830, 2011.
+
+\bibitem{nakamoto}
+S. Nakamoto, ``Bitcoin: A peer-to-peer electronic cash system,'' 2008. [Online]. Available: \url{https://bitcoin.org/bitcoin.pdf}
+
+\end{thebibliography}
+
+\end{document}

@@ -17,3 +17,11 @@ dist/
 
 # Personal notes
 PROJECT.md
+
+# LaTeX build files
+report/*.aux
+report/*.log
+report/*.out
+report/*.synctex.gz
+report/*.fls
+report/*.fdb_latexmk
